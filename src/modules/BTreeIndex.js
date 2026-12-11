@@ -217,30 +217,33 @@ class BTreeIndex {
     }
 
     _rangeSearch(node, min, max, results) {
-        let i = 0;
+        if (!node) return;
 
-        while (i < node.keys.length) {
-            if (node.isLeaf) {
-                if (node.keys[i] >= min && node.keys[i] <= max) {
-                    const values = Array.isArray(node.values[i]) ? node.values[i] : [node.values[i]];
-                    results.push(...values);
-                }
-                i++;
-            } else {
-                if (node.keys[i] > min) {
-                    this._rangeSearch(node.children[i], min, max, results);
-                }
-                if (node.keys[i] >= min && node.keys[i] <= max) {
-                    const values = Array.isArray(node.values[i]) ? node.values[i] : [node.values[i]];
-                    results.push(...values);
-                }
-                i++;
+        // Use binary search to find the starting point in the current node
+        const { index: startIdx } = this._binarySearch(node.keys, min);
+
+        if (node.isLeaf) {
+            for (let i = startIdx; i < node.keys.length; i++) {
+                if (node.keys[i] > max) break; // Exceeded range
+                const values = Array.isArray(node.values[i]) ? node.values[i] : [node.values[i]];
+                results.push(...values);
             }
-        }
+        } else {
+            // For internal nodes, we need to visit all potential subtrees
+            for (let i = startIdx; i <= node.keys.length; i++) {
+                // Check if we should visit this child
+                // We visit child[i] if:
+                // 1. i=0 or min < keys[i-1] (subtree could have values >= min)
+                // 2. keys[i-1] <= max (subtree could have values within range)
 
-        // Search rightmost child
-        if (!node.isLeaf && node.children.length > i) {
-            this._rangeSearch(node.children[i], min, max, results);
+                if (i > 0 && node.keys[i - 1] > max) break;
+
+                this._rangeSearch(node.children[i], min, max, results);
+
+                // If not last child and current key is still within max,
+                // the key itself doesn't hold data in B+ Tree (only leaves),
+                // so we just continue to next child.
+            }
         }
     }
 

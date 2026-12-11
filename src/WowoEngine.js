@@ -39,15 +39,23 @@ class SawitDB {
             console.error(`dbevent is not instanceof DBEvent`);
         }
 
-        // Recovery: Replay WAL if exists
+        // 1. Initialize Pager WITHOUT WAL first for recovery
+        this.pager = new Pager(filePath, null);
+
+        // 2. Recovery: Replay WAL if exists
         if (this.wal && this.wal.enabled) {
             const recovered = this.wal.recover();
             if (recovered.length > 0) {
-                console.log(`[WAL] Recovered ${recovered.length} operations from crash`);
+                console.log(`[WAL] Replaying ${recovered.length} operations for crash recovery...`);
+                this._replayWAL(recovered);
+                this.wal.truncate(); // Clear WAL after successful replay
+                console.log(`[WAL] Recovery complete. main file updated.`);
             }
         }
 
-        this.pager = new Pager(filePath, this.wal);
+        // 3. Attach WAL to Pager for normal operations
+        this.pager.wal = this.wal;
+
         this.indexes = new Map(); // Map of 'tableName.fieldName' -> BTreeIndex
         this.parser = new QueryParser();
 
@@ -73,6 +81,14 @@ class SawitDB {
         this.deleteExecutor = new DeleteExecutor(this);
         this.updateExecutor = new UpdateExecutor(this);
         this.aggregateExecutor = new AggregateExecutor(this);
+
+        this.executors = {
+            'SELECT': this.selectExecutor,
+            'INSERT': this.insertExecutor,
+            'DELETE': this.deleteExecutor,
+            'UPDATE': this.updateExecutor,
+            'AGGREGATE': this.aggregateExecutor
+        };
 
         // PERSISTENCE: Initialize System Tables
         this._initSystem();
@@ -104,6 +120,9 @@ class SawitDB {
     }
 
     close() {
+        if (this.searchManager && typeof this.searchManager._doSave === 'function') {
+            this.searchManager._doSave();
+        }
         if (this.wal) {
             this.wal.close();
         }
@@ -114,69 +133,168 @@ class SawitDB {
     }
 
     /**
-     * Shallow clone a command object for cache retrieval
+     * Deep clone a command object for cache retrieval
+     * Ensures parameters don't leak between executions
      * Faster than JSON.parse(JSON.stringify()) for simple objects
      */
-    _shallowCloneCmd(cmd) {
+    _cloneCmd(cmd) {
+        if (!cmd) return null;
         const clone = { ...cmd };
-        // Deep clone arrays (criteria, joins, cols, sort)
-        if (cmd.criteria) clone.criteria = { ...cmd.criteria };
-        if (cmd.joins) clone.joins = cmd.joins.map(j => ({ ...j, on: { ...j.on } }));
+
+        // Deep clone criteria to avoid mutation of cached templates
+        if (cmd.criteria) {
+            clone.criteria = this._cloneCriteria(cmd.criteria);
+        }
+
+        // Deep clone arrays (joins, cols, sort, data, updates, values)
+        if (cmd.joins) {
+            clone.joins = cmd.joins.map(j => ({
+                ...j,
+                on: j.on ? { ...j.on } : null
+            }));
+        }
         if (cmd.cols) clone.cols = [...cmd.cols];
         if (cmd.sort) clone.sort = { ...cmd.sort };
+        if (cmd.data) clone.data = { ...cmd.data };
+        if (cmd.updates) clone.updates = { ...cmd.updates };
         if (cmd.values) clone.values = { ...cmd.values };
+
         return clone;
     }
 
-    query(queryString, params) {
+    /**
+     * Recursive deep clone for criteria trees
+     * Handles both simple conditions and compound (AND/OR) expressions
+     */
+    _cloneCriteria(criteria) {
+        if (!criteria) return null;
+        if (criteria.type === 'compound') {
+            return {
+                ...criteria,
+                conditions: criteria.conditions.map(c => this._cloneCriteria(c))
+            };
+        }
+        return { ...criteria };
+    }
+
+    /**
+     * Replay WAL operations into the Pager
+     * Used for crash recovery during startup
+     */
+    _replayWAL(operations) {
+        if (!operations || operations.length === 0) return;
+
+        for (const op of operations) {
+            // Apply page-level updates (INSERT, UPDATE, DELETE all log page changes)
+            if (op.afterImage && op.pageId !== undefined) {
+                try {
+                    // writePage is safe here because pager.wal is null during replay
+                    this.pager.writePage(op.pageId, op.afterImage);
+                } catch (e) {
+                    console.error(`[WAL Recovery] Failed to apply page ${op.pageId}:`, e.message);
+                }
+            }
+        }
+        this.pager.flush(); // Ensure all replayed data hits the main disk
+    }
+
+    /**
+     * Checkpoint - Flush memory to disk and truncate WAL
+     * Improves performance and durability
+     */
+    checkpoint() {
+        if (!this.pager) return;
+
+        try {
+            this.pager.flush();
+            if (this.wal && this.wal.enabled) {
+                this.wal.checkpoint(); // Log checkpoint marker
+                this.wal.truncate();   // Safe to truncate now that main file is flushed
+            }
+            return "Checkpoint completed successfully.";
+        } catch (e) {
+            return `Checkpoint failed: ${e.message}`;
+        }
+    }
+
+    query(queryString, params = {}) {
         if (!this.pager) return "Error: Database is closed.";
 
-        // QUERY CACHE - Optimized with shallow clone
-        let cmd;
+        const queryParams = params && typeof params === 'object' ? params : {};
+        const currentUser = queryParams.user || 'admin';
+
         this.queryString = queryString;
         const cacheKey = queryString;
 
-        if (this.queryCache.has(cacheKey) && !params) {
-            const cached = this.queryCache.get(cacheKey);
-            cmd = this._shallowCloneCmd(cached);
+        let cmd;
+        if (this.queryCache.has(cacheKey)) {
+            // Retrieve template from cache and clone it
+            const template = this.queryCache.get(cacheKey);
+            cmd = this._cloneCmd(template);
+
+            // Move to end (LRU)
             this.queryCache.delete(cacheKey);
-            this.queryCache.set(cacheKey, cached);
+            this.queryCache.set(cacheKey, template);
         } else {
             const templateCmd = this.parser.parse(queryString);
-            if (templateCmd.type !== 'ERROR') {
-                if (!params) {
-                    this.queryCache.set(cacheKey, templateCmd);
-                    while (this.queryCache.size > this.queryCacheLimit) {
-                        const firstKey = this.queryCache.keys().next().value;
-                        this.queryCache.delete(firstKey);
-                    }
-                }
-                cmd = templateCmd;
-            } else {
-                return `Error: ${templateCmd.message}`;
+            if (templateCmd.type === 'ERROR') return `Error: ${templateCmd.message}`;
+
+            // Store template in cache
+            this.queryCache.set(cacheKey, templateCmd);
+            if (this.queryCache.size > this.queryCacheLimit) {
+                const firstKey = this.queryCache.keys().next().value;
+                this.queryCache.delete(firstKey);
             }
 
-            if (params) {
-                this.parser._bindParameters(cmd, params);
-            }
+            cmd = this._cloneCmd(templateCmd);
+        }
+
+        // Bind parameters to the CLONED command
+        if (Object.keys(queryParams).length > 0) {
+            this.parser._bindParameters(cmd, queryParams);
         }
 
         if (cmd.type === 'ERROR') return `Error: ${cmd.message}`;
 
         // POS RONDA: Security Check
-        // Assumes session.user is passed in options or handled upstream.
-        // For CLI/Local, user might be undefined -> checks handled in manager (allow all).
-        // If command is system command (SHOW tables etc), table might be null or system table.
         if (cmd.table && !cmd.table.startsWith('_')) {
-            const action = (cmd.type === 'SELECT' || cmd.type === 'BLUSUKAN' || cmd.type === 'SEARCH') ? 'read' : 'write';
+            const action = (cmd.type === 'SELECT' || cmd.type === 'BLUSUKAN' || cmd.type === 'SEARCH' || cmd.type === 'AGGREGATE') ? 'read' : 'write';
             try {
-                this.securityManager.check(params?.user || 'admin', cmd.table, action);
+                this.securityManager.check(currentUser, cmd.table, action);
             } catch (e) {
                 return e.message;
             }
         }
 
         try {
+            // Check if it's a known executor type
+            if (this.executors[cmd.type]) {
+                const executor = this.executors[cmd.type];
+
+                // Transaction check
+                if (['INSERT', 'DELETE', 'UPDATE'].includes(cmd.type) && this.transactionManager.isActive()) {
+                    return this.transactionManager.bufferOperation(cmd.type, cmd);
+                }
+
+                // Special case for SELECT view resolution
+                if (cmd.type === 'SELECT' && this.viewManager.isView(cmd.table)) {
+                    return this.viewManager.executeView(cmd.table, cmd.criteria);
+                }
+
+                const result = executor.execute(cmd, queryParams);
+
+                // Hooks
+                if (['INSERT', 'DELETE', 'UPDATE'].includes(cmd.type)) {
+                    this.triggerManager.handleEvent(cmd.type, cmd.table);
+
+                    if (cmd.type === 'INSERT') {
+                        if (cmd.values) this.searchManager.indexRow(cmd.table, cmd.values.id || Date.now(), cmd.values);
+                    }
+                }
+
+                return result;
+            }
+
             switch (cmd.type) {
                 case 'CREATE_TABLE':
                     return this.tableManager.createTable(cmd.table);
@@ -187,53 +305,11 @@ class SawitDB {
                 case 'SHOW_INDEXES':
                     return this.indexManager.showIndexes(cmd.table);
 
-                case 'INSERT':
-                    if (this.transactionManager.isActive()) {
-                        return this.transactionManager.bufferOperation('INSERT', cmd);
-                    }
-                    const insertResult = this.insertExecutor.execute(cmd);
-                    // KENTONGAN HOOK: AFTER INSERT
-                    this.triggerManager.handleEvent('INSERT', cmd.table);
-                    // BLUSUKAN HOOK: Index the new row (Best effort using values)
-                    if (cmd.values) this.searchManager.indexRow(cmd.table, cmd.values.id || Date.now(), cmd.values);
-                    return insertResult;
-
-                case 'SELECT':
-                    // Check if table is actually a view
-                    if (this.viewManager.isView(cmd.table)) {
-                        return this.viewManager.executeView(cmd.table, cmd.criteria);
-                    }
-                    return this.selectExecutor.execute(cmd);
-
-                case 'DELETE':
-                    if (this.transactionManager.isActive()) {
-                        return this.transactionManager.bufferOperation('DELETE', cmd);
-                    }
-                    const deleteResult = this.deleteExecutor.execute(cmd);
-                    // KENTONGAN HOOK: AFTER DELETE
-                    this.triggerManager.handleEvent('DELETE', cmd.table);
-                    // BLUSUKAN HOOK: De-index (Requires ID, assumes cmd.criteria.val is ID for simple case, else skip)
-                    // This is limited for MVP
-                    return deleteResult;
-
-                case 'UPDATE':
-                    if (this.transactionManager.isActive()) {
-                        return this.transactionManager.bufferOperation('UPDATE', cmd);
-                    }
-                    const updateResult = this.updateExecutor.execute(cmd);
-                    // KENTONGAN HOOK: AFTER UPDATE
-                    this.triggerManager.handleEvent('UPDATE', cmd.table);
-                    // BLUSUKAN: Re-indexing would require old row. Skipping for MVP.
-                    return updateResult;
-
                 case 'DROP_TABLE':
                     return this.tableManager.dropTable(cmd.table);
 
                 case 'CREATE_INDEX':
                     return this.indexManager.createIndex(cmd.table, cmd.field);
-
-                case 'AGGREGATE':
-                    return this.aggregateExecutor.execute(cmd);
 
                 case 'EXPLAIN':
                     return this._explain(cmd.innerCommand);

@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in file.
 
-## [v3.0.0] - UPCOMMING
+## [v3.0.0] - UPCOMING
 
 ### Major Features - AKAD & TEROPONG
 

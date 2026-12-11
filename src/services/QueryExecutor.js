@@ -3,8 +3,14 @@ class QueryExecutor {
         this.db = db;
     }
 
-    execute(cmd) {
+    execute(cmd, params = {}) {
         throw new Error("Method 'execute' must be implemented");
+    }
+
+    checkSecurity(table, action, user = 'admin') {
+        if (this.db.securityManager) {
+            this.db.securityManager.check(user, table, action);
+        }
     }
 }
 

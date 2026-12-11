@@ -205,7 +205,9 @@ class RequestRouter {
             } else {
                 // Local Execution
                 const db = this.dbRegistry.get(session.currentDatabase);
-                result = await Promise.resolve(db.query(query, params));
+                const queryParams = params || {};
+                queryParams.user = session.user || 'admin';
+                result = await Promise.resolve(db.query(query, queryParams));
             }
 
             const duration = Date.now() - startTime;

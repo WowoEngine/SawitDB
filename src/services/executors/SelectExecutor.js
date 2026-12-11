@@ -79,14 +79,18 @@ class SelectExecutor extends QueryExecutor {
             if (!entry) throw new Error(`Kebun '${table}' tidak ditemukan.`);
 
             // OPTIMIZATION: Index Usage logic
-            // Check if we can use index (Equality on indexed field and no sort or sort matches index?)
-            // For now, implementing exact logic from WowoEngine.js
-
-            if (criteria && criteria.op === '=' && !sort) {
+            if (criteria && !sort) {
                 const indexKey = `${table}.${criteria.key}`;
                 if (this.db.indexes.has(indexKey)) {
                     const index = this.db.indexes.get(indexKey);
-                    results = index.search(criteria.val);
+                    if (criteria.op === '=') {
+                        results = index.search(criteria.val);
+                    } else if (criteria.op === 'BETWEEN' && Array.isArray(criteria.val)) {
+                        results = index.range(criteria.val[0], criteria.val[1]);
+                    } else {
+                        const scanLimit = sort ? null : limit;
+                        results = this.db._scanTable(entry, criteria, scanLimit);
+                    }
                 } else {
                     const scanLimit = sort ? null : limit;
                     results = this.db._scanTable(entry, criteria, scanLimit);

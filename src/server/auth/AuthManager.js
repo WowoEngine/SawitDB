@@ -69,7 +69,7 @@ class AuthManager {
         const { username, password } = payload;
 
         if (!this.isEnabled()) {
-            session.setAuth(true);
+            session.setAuth(true, 'guest'); // Default guest user if auth disabled
             return this.server.sendResponse(socket, {
                 type: 'auth_success',
                 message: 'No authentication required'
@@ -78,7 +78,7 @@ class AuthManager {
 
         const storedPassword = this.authConfig[username];
         if (storedPassword && this.verifyPassword(password, storedPassword)) {
-            session.setAuth(true);
+            session.setAuth(true, username);
             this.server.sendResponse(socket, {
                 type: 'auth_success',
                 message: 'Authentication successful'
